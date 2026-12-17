@@ -192,7 +192,8 @@ jobs:
             target: { model: gr100, mig: true, nested_cuda: true }
           - driver_branch: '580'
             target: { model: gr100-nvlink }
-    # Allow 50 minutes for the direct guest and 10 for runner setup and reports.
+    # Allow 50 minutes for the direct guest, or 35 for the nested host, plus
+    # 10 minutes for runner setup and reports.
     # Keep the existing GB202 budget while comparing the parallel tests,
     # including 12 minutes for the opt-in PCI guest. Four- and eight-rank
     # jobs add the 10 minutes from #56.
@@ -332,6 +333,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       executable-sha256: ${{ steps.build.outputs.sha256 }}
+      executable-artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -342,6 +344,7 @@ jobs:
           scripts/build.sh
           sha256sum build/virtual-gpu | awk '{print "sha256=" $1}' >> "$GITHUB_OUTPUT"
       - name: Retain the executable for this CI attempt
+        id: upload
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: virtual-gpu-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -373,7 +376,8 @@ jobs:
     name: Upstream CUDA (${{ matrix.target.model }}${{ matrix.target.nccl_ranks && format(', {0} ranks', matrix.target.nccl_ranks) || '' }}${{ matrix.driver_branch == '580' && ', R580' || '' }})
     needs: [build-upstream-cuda-tests, build-virtual-gpu]
     runs-on: ubuntu-26.04
-    # Allow 50 minutes for the guest and 10 for runner setup and the build.
+    # Allow 50 minutes for the direct guest, or 35 for the nested host, plus
+    # 10 minutes for runner setup and the build.
     # Four- and eight-rank HGX guests have the same additional window as stock acceptance (#56).
     timeout-minutes: ${{ matrix.target.nccl_ranks > 2 && 70 || 60 }}
     strategy:
@@ -421,6 +425,7 @@ jobs:
       - name: Restore the verified Virtual GPU executable
         uses: ./.github/actions/restore-virtual-gpu
         with:
+          executable-artifact-id: ${{ needs.build-virtual-gpu.outputs.executable-artifact-id }}
           executable-sha256: ${{ needs.build-virtual-gpu.outputs.executable-sha256 }}
       - name: Set up VM console redaction
         id: console-redaction
@@ -455,6 +460,16 @@ jobs:
                 --upstream-cuda-test "$bin/all_reduce_perf" \
                 --upstream-cuda-test "$bin/all_gather_perf" \
                 --upstream-cuda-test "$bin/reduce_scatter_perf"
+              # The two-rank NCCL job boots the full board. Run the per-GPU
+              # samples once per model and driver, independently of NCCL ranks.
+              if [ "$NCCL_RANKS" = 2 ]; then
+                samples="$bin"
+                if [ "$GPU_MODEL" = gr100-nvlink ]; then
+                  samples="$bin/gr100"
+                  chmod +x "$samples/deviceQuery" "$samples/vectorAdd"
+                fi
+                set -- "$@" --upstream-cuda-test "$samples/deviceQuery" --upstream-cuda-test "$samples/vectorAdd"
+              fi
               ;;
             *) exit 2 ;;
           esac
@@ -589,6 +604,7 @@ jobs:
       - name: Restore the verified Virtual GPU executable
         uses: ./.github/actions/restore-virtual-gpu
         with:
+          executable-artifact-id: ${{ needs.build-virtual-gpu.outputs.executable-artifact-id }}
           executable-sha256: ${{ needs.build-virtual-gpu.outputs.executable-sha256 }}
       - name: Set up VM console redaction
         id: console-redaction
